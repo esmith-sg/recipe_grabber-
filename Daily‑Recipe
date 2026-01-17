@@ -1,0 +1,474 @@
+## 📌 “Daily‑Recipe” – One‑File Guide you can save & run later
+
+> **What this includes**
+> * A full `app.py` that:
+>   * Fetches **one recipe per UTC day** (once per site visit or via cron)
+>   * Stores the recipe (and all history) in a SQLite database
+>   * Serves three pages:
+>     * `/` – today’s recipe + list of every recipe
+>     * `/recipe/<id>` – detailed view of any past recipe
+>     * `/history` – compact list of everything
+> * Three minimal Jinja templates (`index.html`, `recipe.html`, `history.html`)
+> * A tiny CSS file (`style.css`) – copy from your original repo (no changes needed)
+> * Optional cron snippet to pre‑fetch daily
+
+> **Why this is useful**
+> * Keeps the API call *once per day* – no repeated calls on every page load
+> * Keeps a history for future reference
+> * Easy to drop into a Docker container or run locally
+
+Below is the **complete code** + a step‑by‑step checklist.
+
+---
+
+## 1. Project layout
+
+```
+daily‑recipe/
+├─ app.py
+├─ templates/
+│   ├─ index.html
+│   ├─ recipe.html
+│   └─ history.html
+├─ static/
+│   └─ style.css        ← reuse your existing CSS
+├─ daily_recipe.db      ← created automatically
+└─ .env                 ← optional (see section 4)
+```
+
+> *If you already have a repo, just add the missing files and replace the old `app.py` with the one below.*
+
+---
+
+## 2. `app.py` – the heart of the app
+
+```python
+#!/usr/bin/env python3
+import os
+from datetime import datetime
+import sqlite3
+import requests
+from flask import Flask, render_template, url_for
+
+# ------------------------------------------------------------------
+# 1️⃣  Basic helpers & environment
+# ------------------------------------------------------------------
+app = Flask(__name__)
+
+# ── Optional: load .env values (API key, etc.)
+# ── If you skip .env, set the variables directly in the file below.
+def _getenv(key, default=None):
+    return os.getenv(key, default)
+
+# ------------------------------------------------------------------
+# 3️⃣  Jinja filter to pretty‑print ISO dates
+# ------------------------------------------------------------------
+@app.template_filter('truncate_date')
+def truncate_date(value, fmt="%Y-%m-%d"):
+    """
+    value = ISO‑8601 datetime string
+    return = formatted date string
+    """
+    return datetime.fromisoformat(value).strftime(fmt)
+
+# ------------------------------------------------------------------
+# 4️⃣  Database helper – create tables on first run
+# ------------------------------------------------------------------
+def _ensure_tables():
+    conn = sqlite3.connect('daily_recipe.db')
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS recipes (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            title       TEXT NOT NULL,
+            ingredients TEXT,          -- JSON‑encoded list
+            summary     TEXT,
+            instructions TEXT,
+            image       TEXT,
+            url         TEXT,
+            fetched_at  TEXT NOT NULL    -- ISO 8601 string
+        );
+    """)
+    conn.commit()
+    conn.close()
+
+# ------------------------------------------------------------------
+# 5️⃣  Fetching logic – once per UTC day
+# ------------------------------------------------------------------
+def _today_iso():
+    """Return the current UTC date as ISO‑8601 (YYYY‑MM‑DD)."""
+    return datetime.utcnow().strftime("%Y-%m-%d")
+
+def _fetch_recipe():
+    """Call Spoonacular to get a random recipe."""
+    api_key = _getenv('SPOONACULAR_API_KEY')
+    if not api_key:
+        raise RuntimeError('SPOONACULAR_API_KEY not set')
+    url = "https://api.spoonacular.com/recipes/random"
+    params = {"apiKey": api_key, "number": 1}
+    r = requests.get(url, params=params, timeout=10)
+    r.raise_for_status()
+    data = r.json()["recipes"][0]
+
+    # Normalise the data for storage
+    recipe = {
+        "title": data["title"],
+        "ingredients": [ing["originalString"] for ing in data["extendedIngredients"]],
+        "summary": data["summary"] or "",
+        "instructions": data.get("instructions") or "",
+        "image": data.get("image"),
+        "url": data.get("sourceUrl") or data.get("spoonacularSourceUrl") or "",
+        "fetched_at": datetime.utcnow().isoformat()
+    }
+    return recipe
+
+def _store_recipe(rec):
+    """Insert a new recipe into SQLite (no duplication guard)."""
+    conn = sqlite3.connect('daily_recipe.db')
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO recipes
+        (title, ingredients, summary, instructions, image, url, fetched_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (
+        rec["title"],
+        str(rec["ingredients"]),          # simple string representation
+        rec["summary"],
+        rec["instructions"],
+        rec["image"],
+        rec["url"],
+        rec["fetched_at"]
+    ))
+    conn.commit()
+    rec_id = cur.lastrowid
+    conn.close()
+    rec["id"] = rec_id
+    return rec
+
+def _get_recipe_by_id(rec_id):
+    """Return a recipe row as dict or None."""
+    conn = sqlite3.connect('daily_recipe.db')
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM recipes WHERE id=?", (rec_id,))
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return None
+    return dict(
+        id=row[0], title=row[1], ingredients=row[2].strip("[]' ").split(", "),
+        summary=row[3], instructions=row[4], image=row[5], url=row[6], fetched_at=row[7]
+    )
+
+def _list_history():
+    """Return a list of all recipes ordered by date desc."""
+    conn = sqlite3.connect('daily_recipe.db')
+    cur = conn.cursor()
+    cur.execute("SELECT id, title, fetched_at FROM recipes ORDER BY fetched_at DESC")
+    rows = cur.fetchall()
+    conn.close()
+    return [{"id": r[0], "title": r[1], "fetched_at": r[2]} for r in rows]
+
+# ------------------------------------------------------------------
+# 6️⃣  Daily‑recipe logic – once per UTC day
+# ------------------------------------------------------------------
+def _ensure_today_recipe():
+    """
+    Returns a recipe dict for today.
+    * If one already exists in the DB → return it.
+    * Else fetch, store, and return the new recipe.
+    """
+    conn = sqlite3.connect('daily_recipe.db')
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM recipes WHERE DATE(fetched_at)=DATE(?)", (_today_iso(),))
+    row = cur.fetchone()
+    conn.close()
+
+    if row:
+        # Convert to dict for consistency
+        return dict(
+            id=row[0], title=row[1], ingredients=row[2].strip("[]' ").split(", "),
+            summary=row[3], instructions=row[4], image=row[5], url=row[6],
+            fetched_at=row[7]
+        )
+
+    # No recipe today → fetch, store, return
+    recipe = _fetch_recipe()
+    return _store_recipe(recipe)
+
+# ------------------------------------------------------------------
+# 7️⃣  Flask routes
+# ------------------------------------------------------------------
+@app.route("/")
+def index():
+    today = _ensure_today_recipe()
+    history = _list_history()
+    return render_template("index.html", today=today, history=history)
+
+@app.route("/recipe/<int:rec_id>")
+def recipe_page(rec_id):
+    rec = _get_recipe_by_id(rec_id)
+    if not rec:
+        return "Recipe not found", 404
+    return render_template("recipe.html", recipe=rec)
+
+@app.route("/history")
+def history_page():
+    history = _list_history()
+    return render_template("history.html", history=history)
+
+# ------------------------------------------------------------------
+# 8️⃣  Init helper: create tables on first run
+# ------------------------------------------------------------------
+if __name__ == "__main__":
+    _ensure_tables()
+    # Optional: run with gunicorn or the builtin dev server
+    # gunicorn --bind 0.0.0.0:5000 app:app
+    # Or simply:
+    app.run(host="0.0.0.0", port=5000, debug=False)
+```
+
+**Key points inside the file**
+
+| Section | What it does |
+|---------|--------------|
+| `truncate_date` filter | Formats ISO strings for the templates |
+| `_ensure_today_recipe` | Guarantees *one* API call per UTC day |
+| `app.run(...)` | Starts the server – replace with `gunicorn` inside Docker if you want more throughput |
+
+---
+
+## 3. Templates
+
+### `templates/index.html`
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Daily Recipe – Today</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header><h1>📅 Daily Recipe (UTC)</h1></header>
+<main>
+    {% if today %}
+    <section id="today">
+        <h2>{{ today.title }}</h2>
+        <p><em>Fetched on {{ today.fetched_at|truncate_date }}</em></p>
+        {% if today.image %}<img src="{{ today.image }}" alt="{{ today.title }}" class="recipe-img">{% endif %}
+        <h3>Ingredients</h3>
+        <ul>{% for ing in today.ingredients %}<li>{{ ing }}</li>{% endfor %}</ul>
+        <h3>Summary</h3>
+        <div class="markdown" data-html="{{ today.summary }}"></div>
+        {% if today.instructions %}
+        <h3>Instructions</h3>
+        <div class="markdown" data-html="{{ today.instructions }}"></div>
+        {% endif %}
+    </section>
+    {% endif %}
+
+    <section id="history">
+        <h2>History – click any title to view</h2>
+        <table>
+            <thead><tr><th>Date</th><th>Title</th></tr></thead>
+            <tbody>
+            {% for r in history %}
+                <tr>
+                    <td>{{ r.fetched_at|truncate_date }}</td>
+                    <td><a href="{{ url_for('recipe_page', rec_id=r.id) }}">{{ r.title }}</a></td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        <p><a href="{{ url_for('history_page') }}">View compact history</a></p>
+    </section>
+</main>
+<footer><p>Fetched once per day – <a href="{{ url_for('index') }}">Refresh</a></p></footer>
+
+<script>
+document.querySelectorAll('.markdown').forEach(el=>{
+  const html = el.dataset.html;
+  if(html) el.innerHTML=html;
+});
+</script>
+</body>
+</html>
+```
+
+### `templates/recipe.html`
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>{{ recipe.title }} – Details</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header><h1>{{ recipe.title }}</h1></header>
+<main>
+    <p><em>Fetched on {{ recipe.fetched_at|truncate_date }}</em></p>
+    {% if recipe.image %}<img src="{{ recipe.image }}" alt="{{ recipe.title }}" class="recipe-img">{% endif %}
+    <h3>Ingredients</h3>
+    <ul>{% for ing in recipe.ingredients %}<li>{{ ing }}</li>{% endfor %}</ul>
+    <h3>Summary</h3>
+    <div class="markdown" data-html="{{ recipe.summary }}"></div>
+    {% if recipe.instructions %}
+    <h3>Instructions</h3>
+    <div class="markdown" data-html="{{ recipe.instructions }}"></div>
+    {% endif %}
+    <p><a href="{{ recipe.url }}" target="_blank">Original source</a></p>
+    <p><a href="{{ url_for('index') }}">← Back to Today</a></p>
+</main>
+<footer></footer>
+
+<script>
+document.querySelectorAll('.markdown').forEach(el=>{
+  const html=el.dataset.html;
+  if(html) el.innerHTML=html;
+});
+</script>
+</body>
+</html>
+```
+
+### `templates/history.html`
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Compact History</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header><h1>Compact History</h1></header>
+<main>
+    <ul>
+    {% for r in history %}
+        <li><a href="{{ url_for('recipe_page', rec_id=r.id) }}">{{ r.title }} ({{ r.fetched_at|truncate_date }})</a></li>
+    {% endfor %}
+    </ul>
+</main>
+<footer><p><a href="{{ url_for('index') }}">← Back to Today</a></p></footer>
+</body>
+</html>
+```
+
+> **Tip** – The CSS classes (`recipe-img`, `markdown`) are the same as in your existing styles, so you don't need to touch your `style.css`.
+
+---
+
+## 4. .env (optional)
+
+If you don't want to hard‑code the API key, create a file called `.env` in the same directory:
+
+```
+SPOONACULAR_API_KEY=your_spoonacular_api_key_here
+```
+
+Flask’s `app.run()` will read it via `os.getenv`.  
+If you’re using Docker, you can pass it as an env var in the container.
+
+---
+
+## 5. Running locally
+
+```bash
+# Install dependencies
+pip install -r requirements.txt   # (see below)
+
+# Optional: set API key
+export SPOONACULAR_API_KEY=xxxxxx
+
+# Run
+python app.py
+```
+
+You should see the server on `http://localhost:5000/`.  
+Open the URL – the app will fetch a random recipe, store it, and then show it.  
+Refreshing the page *today* will not call the API again.
+
+---
+
+## 6. Docker / Gunicorn (recommended for production)
+
+`Dockerfile` example:
+
+```dockerfile
+FROM python:3.11-slim
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y gcc libpq-dev
+
+# Install Python packages
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy app files
+COPY . /app
+WORKDIR /app
+
+# Environment variables (set on container run)
+ENV SPOONACULAR_API_KEY=YOUR_KEY
+ENV FLASK_APP=app
+ENV FLASK_ENV=production
+
+# Expose port
+EXPOSE 5000
+
+# Start the server
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "app:app"]
+```
+
+`requirements.txt`
+
+```
+Flask==2.3.3
+gunicorn==20.1.0
+requests==2.31.0
+```
+
+Build & run:
+
+```bash
+docker build -t daily-recipe .
+docker run -d -p 5000:5000 -e SPOONACULAR_API_KEY=xxxxxx daily-recipe
+```
+
+Your API key is now safely passed via environment.
+
+---
+
+## 7. Optional: cron / scheduled fetch
+
+If you want to *pre‑fetch* a recipe at a specific time (e.g., midnight) so that the site is instantly ready, add a small script that runs once per day:
+
+```bash
+#!/usr/bin/env bash
+export SPOONACULAR_API_KEY=your_key
+python -c 'import app; app._ensure_today_recipe()' >/dev/null 2>&1
+```
+
+Schedule via cron:
+
+```
+0 0 * * * /usr/local/bin/python /path/to/app.py
+```
+
+But the core Flask logic already ensures the call happens on the first request of the day, so this is optional.
+
+---
+
+## 8. Summary
+
+- **`app.py`** contains all logic, from environment loading to DB creation.
+- **Templates** render today’s recipe and the historical list.
+- **`_ensure_today_recipe()`** guarantees that no matter how many times the `/` route is hit, Spoonacular is called only once per UTC day.
+- **SQLite** stores recipes with an ISO `fetched_at` timestamp, which is what makes the uniqueness check simple.
+- **Optional** Docker/Gunicorn setup provided for production.
+
+You now have a self‑contained, easily deployable Flask app that fetches a random recipe from Spoonacular once per day, stores it, and displays it with a simple history view. Happy cooking!
